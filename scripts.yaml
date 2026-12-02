@@ -31,7 +31,7 @@ matches:
     label: "dotenv-diff — Compare multiple .env files. Usage: dotenv-diff summary <file_1> <file_2>"
 
   - trigger: ":script"
-    replace: "$(espanso path config)/match/public/scripts/export-claude-conversation.sh\n"
+    replace: "$(espanso path config)/match/public/scripts/export-claude-conversation.py\n"
     label: "export-claude-conversation — Export Claude conversation to markdown"
 
   - trigger: ":script"
