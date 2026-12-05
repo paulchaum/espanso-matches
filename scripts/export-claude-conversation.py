@@ -77,6 +77,8 @@ class ClaudeConversationExtractor:
             detailed: If True, include tool use, MCP responses, and system messages
         """
         conversation = []
+        tool_use_ids = set()  # ids of tool calls already rendered
+        tool_results: Dict[str, str] = {}  # tool_use_id -> formatted result
 
         try:
             with open(jsonl_path, "r", encoding="utf-8") as f:
@@ -100,12 +102,36 @@ class ClaudeConversationExtractor:
                                         }
                                     )
 
+                                # Tool results are content blocks of user messages
+                                if detailed and isinstance(content, list):
+                                    for item in content:
+                                        if isinstance(item, dict) and item.get("type") == "tool_result":
+                                            output = self._tool_result_text(item.get("content", ""))
+                                            prefix = "❌ Error:" if item.get("is_error") else "📤 Result:"
+                                            tool_id = item.get("tool_use_id", "")
+                                            if tool_id in tool_use_ids:
+                                                # Shown under its tool call (see marker below)
+                                                tool_results[tool_id] = f"{prefix}\n{self._fence(output)}"
+                                                continue
+                                            conversation.append(
+                                                {
+                                                    "role": "tool_result",
+                                                    "content": f"{prefix}\n{output}",
+                                                    "timestamp": entry.get("timestamp", ""),
+                                                }
+                                            )
+
                         # Extract assistant messages
                         elif entry.get("type") == "assistant" and "message" in entry:
                             msg = entry["message"]
                             if isinstance(msg, dict) and msg.get("role") == "assistant":
                                 content = msg.get("content", [])
                                 text = self._extract_text_content(content, detailed=detailed)
+                                if detailed and isinstance(content, list):
+                                    tool_use_ids.update(
+                                        item.get("id", "") for item in content
+                                        if isinstance(item, dict) and item.get("type") == "tool_use"
+                                    )
 
                                 if text and text.strip():
                                     conversation.append(
@@ -164,7 +190,42 @@ class ClaudeConversationExtractor:
         except Exception as e:
             print(f"❌ Error reading file {jsonl_path}: {e}")
 
+        # Put each tool result under its tool call, then normalize line endings
+        # (tool outputs may contain CRLF or bare CR)
+        for msg in conversation:
+            content = self.RESULT_MARKER.sub(
+                lambda m: tool_results.get(m.group(1), ""), msg["content"]
+            )
+            msg["content"] = content.replace("\r\n", "\n").replace("\r", "\n")
+
         return conversation
+
+    RESULT_MARKER = re.compile(r"\x00TOOL_RESULT:([^\x00]*)\x00")
+
+    @staticmethod
+    def _fence(text: str, lang: str = "") -> str:
+        """Wrap text in a markdown code fence longer than any backtick run inside it."""
+        longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+        fence = "`" * max(3, longest + 1)
+        return f"{fence}{lang}\n{text}\n{fence}"
+
+    @staticmethod
+    def _tool_result_text(content) -> str:
+        """Flatten a tool_result block's content (string or list of blocks)."""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("type") == "text":
+                        parts.append(block.get("text", ""))
+                    elif block.get("type") == "image":
+                        parts.append("[image]")
+                    else:
+                        parts.append(f"[{block.get('type', 'unknown')}]")
+            return "\n".join(parts)
+        return str(content)
 
     def _extract_text_content(self, content, detailed: bool = False) -> str:
         """Extract text from various content formats Claude uses.
@@ -187,7 +248,11 @@ class ClaudeConversationExtractor:
                         tool_name = item.get("name", "unknown")
                         tool_input = item.get("input", {})
                         text_parts.append(f"\n🔧 Using tool: {tool_name}")
-                        text_parts.append(f"Input: {json.dumps(tool_input, indent=2)}\n")
+                        text_parts.append(
+                            f"Input:\n{self._fence(json.dumps(tool_input, indent=2, ensure_ascii=False), 'json')}\n"
+                        )
+                        # Replaced by the tool's result once it is read
+                        text_parts.append(f"\x00TOOL_RESULT:{item.get('id', '')}\x00")
             return "\n".join(text_parts)
         else:
             return str(content)
