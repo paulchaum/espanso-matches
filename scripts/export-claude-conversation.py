@@ -400,10 +400,58 @@ class ClaudeConversationExtractor:
             return title or self.get_session_title(jsonl_path), parent_id
         return self.get_session_title(jsonl_path), None
 
+    @staticmethod
+    def _parse_timestamp(ts: str) -> Optional[datetime]:
+        """Parse an ISO timestamp from the logs (UTC) into local time."""
+        try:
+            return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+        except (ValueError, AttributeError):
+            return None
+
+    def _format_msg_time(self, ts: str) -> str:
+        """Format a message timestamp as local 'YYYY-MM-DD HH:MM:SS' ('' if unknown)."""
+        dt = self._parse_timestamp(ts) if ts else None
+        return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else ""
+
+    def session_created_at(self, jsonl_path: Path) -> Optional[datetime]:
+        """Return when a session was created, in local time.
+
+        A forked session starts with copies of the original's messages, which keep
+        their original timestamps (and carry a forkedFrom field): skip them.
+        """
+        first_ts = None
+        try:
+            with open(jsonl_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if '"timestamp"' not in line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    ts = entry.get("timestamp")
+                    if not ts:
+                        continue
+                    first_ts = first_ts or ts
+                    if not entry.get("forkedFrom"):
+                        return self._parse_timestamp(ts)
+        except OSError:
+            return None
+        return self._parse_timestamp(first_ts) if first_ts else None
+
+    def _resolve_created(
+        self, conversation: List[Dict[str, str]], created: Optional[datetime]
+    ) -> datetime:
+        """Creation time if known, else the first message's time, else now."""
+        if created is None:
+            created = self._parse_timestamp(conversation[0].get("timestamp", ""))
+        return created or datetime.now().astimezone()
+
     def _build_filename(
-        self, date_str: str, session_id: str, ext: str, title: Optional[str] = None,
+        self, created: datetime, session_id: str, ext: str, title: Optional[str] = None,
         parent_id: Optional[str] = None,
     ) -> str:
+        date_str = created.strftime("%Y-%m-%d_%H-%M-%S")
         if parent_id:
             # e.g. 91a6900b-agent-af6512de
             file_id = f"{parent_id[:8]}-{session_id[:14]}"
@@ -416,59 +464,46 @@ class ClaudeConversationExtractor:
 
     def save_as_markdown(
         self, conversation: List[Dict[str, str]], session_id: str,
-        title: Optional[str] = None, parent_id: Optional[str] = None
+        title: Optional[str] = None, parent_id: Optional[str] = None,
+        created: Optional[datetime] = None,
     ) -> Optional[Path]:
         """Save conversation as clean markdown file."""
         if not conversation:
             return None
 
-        # Get timestamp from first message
-        first_timestamp = conversation[0].get("timestamp", "")
-        if first_timestamp:
-            try:
-                # Parse ISO timestamp
-                dt = datetime.fromisoformat(first_timestamp.replace("Z", "+00:00"))
-                date_str = dt.strftime("%Y-%m-%d")
-                time_str = dt.strftime("%H:%M:%S")
-            except Exception:
-                date_str = datetime.now().strftime("%Y-%m-%d")
-                time_str = ""
-        else:
-            date_str = datetime.now().strftime("%Y-%m-%d")
-            time_str = ""
-
-        filename = self._build_filename(date_str, session_id, "md", title, parent_id)
+        created = self._resolve_created(conversation, created)
+        filename = self._build_filename(created, session_id, "md", title, parent_id)
         output_path = self.output_dir / filename
 
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(f"# {title}\n\n" if title else "# Claude Conversation Log\n\n")
             f.write(f"Session ID: {session_id}\n")
-            f.write(f"Date: {date_str}")
-            if time_str:
-                f.write(f" {time_str}")
+            f.write(f"Date: {created.strftime('%Y-%m-%d %H:%M:%S')}")
             f.write("\n\n---\n\n")
 
             for msg in conversation:
                 role = msg["role"]
                 content = msg["content"]
-                
+                when = self._format_msg_time(msg.get("timestamp", ""))
+                when = f" {when}" if when else ""
+
                 if role == "user":
-                    f.write("## 👤 User\n\n")
+                    f.write(f"## 👤 User{when}\n\n")
                     f.write(f"{content}\n\n")
                 elif role == "assistant":
-                    f.write("## 🤖 Claude\n\n")
+                    f.write(f"## 🤖 Claude{when}\n\n")
                     f.write(f"{content}\n\n")
                 elif role == "tool_use":
-                    f.write("### 🔧 Tool Use\n\n")
+                    f.write(f"### 🔧 Tool Use{when}\n\n")
                     f.write(f"{content}\n\n")
                 elif role == "tool_result":
-                    f.write("### 📤 Tool Result\n\n")
+                    f.write(f"### 📤 Tool Result{when}\n\n")
                     f.write(f"{content}\n\n")
                 elif role == "system":
-                    f.write("### ℹ️ System\n\n")
+                    f.write(f"### ℹ️ System{when}\n\n")
                     f.write(f"{content}\n\n")
                 else:
-                    f.write(f"## {role}\n\n")
+                    f.write(f"## {role}{when}\n\n")
                     f.write(f"{content}\n\n")
                 f.write("---\n\n")
 
@@ -476,24 +511,16 @@ class ClaudeConversationExtractor:
     
     def save_as_json(
         self, conversation: List[Dict[str, str]], session_id: str,
-        title: Optional[str] = None, parent_id: Optional[str] = None
+        title: Optional[str] = None, parent_id: Optional[str] = None,
+        created: Optional[datetime] = None,
     ) -> Optional[Path]:
         """Save conversation as JSON file."""
         if not conversation:
             return None
 
-        # Get timestamp from first message
-        first_timestamp = conversation[0].get("timestamp", "")
-        if first_timestamp:
-            try:
-                dt = datetime.fromisoformat(first_timestamp.replace("Z", "+00:00"))
-                date_str = dt.strftime("%Y-%m-%d")
-            except Exception:
-                date_str = datetime.now().strftime("%Y-%m-%d")
-        else:
-            date_str = datetime.now().strftime("%Y-%m-%d")
-
-        filename = self._build_filename(date_str, session_id, "json", title, parent_id)
+        created = self._resolve_created(conversation, created)
+        date_str = created.strftime("%Y-%m-%d")
+        filename = self._build_filename(created, session_id, "json", title, parent_id)
         output_path = self.output_dir / filename
 
         # Create JSON structure
@@ -512,27 +539,17 @@ class ClaudeConversationExtractor:
     
     def save_as_html(
         self, conversation: List[Dict[str, str]], session_id: str,
-        title: Optional[str] = None, parent_id: Optional[str] = None
+        title: Optional[str] = None, parent_id: Optional[str] = None,
+        created: Optional[datetime] = None,
     ) -> Optional[Path]:
         """Save conversation as HTML file with syntax highlighting."""
         if not conversation:
             return None
 
-        # Get timestamp from first message
-        first_timestamp = conversation[0].get("timestamp", "")
-        if first_timestamp:
-            try:
-                dt = datetime.fromisoformat(first_timestamp.replace("Z", "+00:00"))
-                date_str = dt.strftime("%Y-%m-%d")
-                time_str = dt.strftime("%H:%M:%S")
-            except Exception:
-                date_str = datetime.now().strftime("%Y-%m-%d")
-                time_str = ""
-        else:
-            date_str = datetime.now().strftime("%Y-%m-%d")
-            time_str = ""
-
-        filename = self._build_filename(date_str, session_id, "html", title, parent_id)
+        created = self._resolve_created(conversation, created)
+        date_str = created.strftime("%Y-%m-%d")
+        time_str = created.strftime("%H:%M:%S")
+        filename = self._build_filename(created, session_id, "html", title, parent_id)
         output_path = self.output_dir / filename
 
         # HTML template with modern styling
@@ -646,7 +663,10 @@ class ClaudeConversationExtractor:
                     "tool_result": "📤 Tool Result",
                     "system": "ℹ️ System"
                 }.get(role, role)
-                
+                when = self._format_msg_time(msg.get("timestamp", ""))
+                if when:
+                    role_display += f" {when}"
+
                 f.write(f'    <div class="message {role}">\n')
                 f.write(f'        <div class="role">{role_display}</div>\n')
                 f.write(f'        <div class="content">{content}</div>\n')
@@ -658,21 +678,23 @@ class ClaudeConversationExtractor:
 
     def save_conversation(
         self, conversation: List[Dict[str, str]], session_id: str, format: str = "markdown",
-        title: Optional[str] = None, parent_id: Optional[str] = None
+        title: Optional[str] = None, parent_id: Optional[str] = None,
+        created: Optional[datetime] = None,
     ) -> Optional[Path]:
         """Save conversation in the specified format.
-        
+
         Args:
             conversation: The conversation data
             session_id: Session identifier
             format: Output format ('markdown', 'json', 'html')
+            created: Session creation time (see session_created_at)
         """
         if format == "markdown":
-            return self.save_as_markdown(conversation, session_id, title, parent_id)
+            return self.save_as_markdown(conversation, session_id, title, parent_id, created)
         elif format == "json":
-            return self.save_as_json(conversation, session_id, title, parent_id)
+            return self.save_as_json(conversation, session_id, title, parent_id, created)
         elif format == "html":
-            return self.save_as_html(conversation, session_id, title, parent_id)
+            return self.save_as_html(conversation, session_id, title, parent_id, created)
         else:
             print(f"❌ Unsupported format: {format}")
             return None
@@ -834,6 +856,7 @@ class ClaudeConversationExtractor:
                         output_path = self.save_conversation(
                             conversation, session_path.stem, format=format,
                             title=title, parent_id=parent_id,
+                            created=self.session_created_at(session_path),
                         )
                     finally:
                         self.output_dir = base_output_dir
@@ -1049,6 +1072,7 @@ Examples:
                                 output = extractor.save_conversation(
                                     conversation, selected_path.stem, format=args.format,
                                     title=title, parent_id=parent_id,
+                                    created=extractor.session_created_at(selected_path),
                                 )
                                 print(f"✅ Saved: {output.name}")
             except (EOFError, KeyboardInterrupt):
@@ -1164,7 +1188,10 @@ def launch_interactive():
                     conversation = extractor.extract_conversation(selected_file)
                     if conversation:
                         session_id = selected_file.stem
-                        output = extractor.save_as_markdown(conversation, session_id)
+                        output = extractor.save_as_markdown(
+                            conversation, session_id,
+                            created=extractor.session_created_at(selected_file),
+                        )
                         print(f"✅ Saved: {output.name}")
             except (EOFError, KeyboardInterrupt):
                 print("\n👋 Cancelled")
