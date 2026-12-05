@@ -77,6 +77,7 @@ class ClaudeConversationExtractor:
             detailed: If True, include tool use, MCP responses, and system messages
         """
         conversation = []
+        user_texts = set()  # texts of real user messages, to drop duplicate queued ones
         tool_use_ids = set()  # ids of tool calls already rendered
         tool_results: Dict[str, str] = {}  # tool_use_id -> formatted result
 
@@ -93,10 +94,19 @@ class ClaudeConversationExtractor:
                                 content = msg.get("content", "")
                                 text = self._extract_text_content(content)
 
+                                if entry.get("isCompactSummary"):
+                                    role = "compact_summary"
+                                elif entry.get("isMeta"):
+                                    # Written by Claude Code (skill content, image paths...), not typed
+                                    role = "system"
+                                else:
+                                    role = "user"
+                                    user_texts.add(text.strip())
+
                                 if text and text.strip():
                                     conversation.append(
                                         {
-                                            "role": "user",
+                                            "role": role,
                                             "content": text,
                                             "timestamp": entry.get("timestamp", ""),
                                         }
@@ -142,44 +152,60 @@ class ClaudeConversationExtractor:
                                         }
                                     )
                         
-                        # Include tool use and system messages if detailed mode
-                        elif detailed:
-                            # Extract tool use events
-                            if entry.get("type") == "tool_use":
-                                tool_data = entry.get("tool", {})
-                                tool_name = tool_data.get("name", "unknown")
-                                tool_input = tool_data.get("input", {})
-                                conversation.append(
-                                    {
-                                        "role": "tool_use",
-                                        "content": f"🔧 Tool: {tool_name}\nInput: {json.dumps(tool_input, indent=2)}",
-                                        "timestamp": entry.get("timestamp", ""),
-                                    }
-                                )
-                            
-                            # Extract tool results
-                            elif entry.get("type") == "tool_result":
-                                result = entry.get("result", {})
-                                output = result.get("output", "") or result.get("error", "")
-                                conversation.append(
-                                    {
-                                        "role": "tool_result",
-                                        "content": f"📤 Result:\n{output}",
-                                        "timestamp": entry.get("timestamp", ""),
-                                    }
-                                )
-                            
-                            # Extract system messages
-                            elif entry.get("type") == "system" and "message" in entry:
-                                msg = entry.get("message", "")
-                                if msg:
+                        # Marks where the conversation was compacted (summary follows)
+                        elif entry.get("type") == "system" and entry.get("subtype") == "compact_boundary":
+                            meta = entry.get("compactMetadata") or {}
+                            details = ", ".join(
+                                str(x) for x in (
+                                    meta.get("trigger"),
+                                    f"{meta['preTokens']} → {meta['postTokens']} tokens"
+                                    if "preTokens" in meta and "postTokens" in meta else None,
+                                ) if x
+                            )
+                            conversation.append(
+                                {
+                                    "role": "system",
+                                    "content": "🗜️ Conversation compacted" + (f" ({details})" if details else ""),
+                                    "timestamp": entry.get("timestamp", ""),
+                                }
+                            )
+
+                        elif entry.get("type") == "attachment":
+                            attachment = entry.get("attachment") or {}
+                            kind = attachment.get("type")
+
+                            # Messages typed (or notifications received) while Claude was working
+                            if kind == "queued_command":
+                                text = self._extract_text_content(attachment.get("prompt", "")).strip()
+                                if text.startswith("<task-notification"):
+                                    if detailed:
+                                        conversation.append(
+                                            {
+                                                "role": "system",
+                                                "content": f"🔔 Background task notification\n{self._fence(text)}",
+                                                "timestamp": entry.get("timestamp", ""),
+                                            }
+                                        )
+                                elif text:
                                     conversation.append(
                                         {
-                                            "role": "system",
-                                            "content": f"ℹ️ System: {msg}",
+                                            "role": "user",
+                                            "content": text,
                                             "timestamp": entry.get("timestamp", ""),
+                                            "queued": True,  # dropped below if also a user message
                                         }
                                     )
+
+                            # Files attached with @file
+                            elif kind == "file" and detailed:
+                                path = attachment.get("filename", "")
+                                conversation.append(
+                                    {
+                                        "role": "attachment",
+                                        "content": f"📎 File: {path}\n{self._attached_file_text(attachment)}",
+                                        "timestamp": entry.get("timestamp", ""),
+                                    }
+                                )
 
                     except json.JSONDecodeError:
                         continue
@@ -189,6 +215,12 @@ class ClaudeConversationExtractor:
 
         except Exception as e:
             print(f"❌ Error reading file {jsonl_path}: {e}")
+
+        # A queued message usually also arrives later as a regular user message
+        conversation = [
+            msg for msg in conversation
+            if not (msg.pop("queued", False) and msg["content"].strip() in user_texts)
+        ]
 
         # Put each tool result under its tool call, then normalize line endings
         # (tool outputs may contain CRLF or bare CR)
@@ -208,6 +240,15 @@ class ClaudeConversationExtractor:
         longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
         fence = "`" * max(3, longest + 1)
         return f"{fence}{lang}\n{text}\n{fence}"
+
+    def _attached_file_text(self, attachment: dict) -> str:
+        """Render the content of a file attached with @file, fenced."""
+        content = attachment.get("content") or {}
+        file_data = content.get("file") if isinstance(content, dict) else None
+        if isinstance(file_data, dict) and isinstance(file_data.get("content"), str):
+            return self._fence(file_data["content"])
+        kind = content.get("type", "unknown") if isinstance(content, dict) else "unknown"
+        return f"[{kind}]"
 
     @staticmethod
     def _tool_result_text(content) -> str:
@@ -243,6 +284,14 @@ class ClaudeConversationExtractor:
                 if isinstance(item, dict):
                     if item.get("type") == "text":
                         text_parts.append(item.get("text", ""))
+                    elif item.get("type") == "image":
+                        text_parts.append("🖼️ [image]")
+                    elif detailed and item.get("type") == "thinking" and item.get("thinking", "").strip():
+                        # Blank lines around the body so markdown renders inside <details>
+                        text_parts.append(
+                            f"<details>\n<summary>💭 Thinking</summary>\n\n"
+                            f"{item['thinking'].strip()}\n\n</details>\n"
+                        )
                     elif detailed and item.get("type") == "tool_use":
                         # Include tool use details in detailed mode
                         tool_name = item.get("name", "unknown")
@@ -502,6 +551,12 @@ class ClaudeConversationExtractor:
                 elif role == "system":
                     f.write(f"### ℹ️ System{when}\n\n")
                     f.write(f"{content}\n\n")
+                elif role == "compact_summary":
+                    f.write(f"## 🗜️ Compaction Summary{when}\n\n")
+                    f.write(f"{content}\n\n")
+                elif role == "attachment":
+                    f.write(f"### 📎 Attachment{when}\n\n")
+                    f.write(f"{content}\n\n")
                 else:
                     f.write(f"## {role}{when}\n\n")
                     f.write(f"{content}\n\n")
@@ -661,7 +716,9 @@ class ClaudeConversationExtractor:
                     "assistant": "🤖 Claude",
                     "tool_use": "🔧 Tool Use",
                     "tool_result": "📤 Tool Result",
-                    "system": "ℹ️ System"
+                    "system": "ℹ️ System",
+                    "compact_summary": "🗜️ Compaction Summary",
+                    "attachment": "📎 Attachment",
                 }.get(role, role)
                 when = self._format_msg_time(msg.get("timestamp", ""))
                 if when:
